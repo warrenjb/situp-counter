@@ -49,6 +49,24 @@
   }
   #startBtn { width: 100%; padding: 20px 10px; font-size: 1.3rem; background: var(--accent); color: #fff; border-color: var(--accent); }
   #startBtn.stop { background: var(--warn); border-color: var(--warn); }
+  #startBtn.ready { animation: pulse 1.2s ease-in-out infinite; }
+  @keyframes pulse { 0%,100% { box-shadow: 0 0 0 0 rgba(22,163,74,.55); } 50% { box-shadow: 0 0 0 10px rgba(22,163,74,0); } }
+  @media (prefers-reduced-motion: reduce) { #startBtn.ready { animation: none; outline: 3px solid var(--accent); outline-offset: 2px; } }
+
+  /* Rest timer */
+  .rest { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+  .rest-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+  .rest-head span { color: var(--muted); font-size: .9rem; }
+  #restClock { font-size: 2.2rem; font-weight: 800; font-variant-numeric: tabular-nums; }
+  #restClock.over { color: var(--accent); }
+  .rest-bar { height: 8px; background: var(--track); border-radius: 4px; overflow: hidden; margin: 8px 0 10px; }
+  #restFill { height: 100%; width: 0; background: var(--mid); border-radius: 4px; transition: width .25s linear; }
+  #restFill.done { background: var(--accent); }
+  .chips { display: flex; gap: 6px; }
+  .chips button { min-width: 0; padding: 10px 4px; font-size: .9rem; }
+  .chips button[aria-pressed="true"] { background: var(--text); color: var(--bg); border-color: var(--text); }
+  #restActions { display: none; gap: 6px; margin-top: 6px; }
+  #restActions button { min-width: 0; padding: 10px 4px; font-size: .9rem; }
   button.solid { background: var(--text); color: var(--bg); border-color: var(--text); }
   button:disabled { opacity: .4; }
   label.toggle { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: .9rem; margin-top: 12px; }
@@ -160,6 +178,24 @@
     <button id="connectBtn">Connect</button>
   </div>
   <label class="toggle"><input type="checkbox" id="speak"> Say each count out loud</label>
+
+  <div class="rest" id="restBox">
+    <div class="rest-head">
+      <span id="restLabel">Rest timer · starts when you stop a set</span>
+      <b id="restClock">1:00</b>
+    </div>
+    <div class="rest-bar"><div id="restFill"></div></div>
+    <div class="chips" role="group" aria-label="Rest length">
+      <button data-rest="30">30s</button>
+      <button data-rest="60">1 min</button>
+      <button data-rest="90">1:30</button>
+      <button data-rest="120">2 min</button>
+    </div>
+    <div class="row" id="restActions">
+      <button id="restAdd">+15s</button>
+      <button id="restSkip">Skip rest</button>
+    </div>
+  </div>
 </div>
 
 <div class="card" id="ghCard"></div>
@@ -324,8 +360,10 @@ function addSet(r, p, ms) {
     rep_times_ms: repTimes.slice(),
     up_deg: boardCfg ? boardCfg.up : null,
     down_deg: boardCfg ? boardCfg.down : null,
-    partial_deg: boardCfg ? boardCfg.partial : null
+    partial_deg: boardCfg ? boardCfg.partial : null,
+    rest_before_s: restBeforeSeconds(new Date(ended.getTime() - ms))
   };
+  lastSetEnd = { at: ended.getTime(), person: $('person').value };
   completedSets.push(row);
   // Google Health: Warren's sets go up as a Calisthenics session
   if (r > 0 && row.person === 'Warren') {
@@ -337,7 +375,8 @@ function addSet(r, p, ms) {
     `<span><span class="n">Set ${completedSets.length}</span> · ${row.person} · ${r} reps` +
     (p ? ` · ${p} partial` : '') +
     `<br><span class="sync" data-id="${row.client_id}">Saving…</span>${GoogleHealth.badge(row.client_id)}</span>` +
-    `<span class="d">${fmtTime(ms)}${pace ? ` · ${pace.toFixed(1)} s/rep` : ''}</span>`;
+    `<span class="d">${fmtTime(ms)}${pace ? ` · ${pace.toFixed(1)} s/rep` : ''}` +
+    (row.rest_before_s != null ? `<br>rested ${fmtTime(row.rest_before_s * 1000)}` : '') + `</span>`;
   $('sets').prepend(li);
   $('setsCard').style.display = 'block';
   enqueue(row);
@@ -616,6 +655,7 @@ function handleLine(line) {
     case 'STARTED':
       clearTimeout(startTimeout);
       starting = false; running = true;
+      stopRest();
       resetDisplay();
       setStart = Date.now();
       setPhase('Go!', true);
@@ -653,6 +693,7 @@ function handleLine(line) {
         addSet(r, p, ms);
         setPhase(`Set complete: ${r} reps`);
         speak(`Done. ${r} reps`);
+        startRest();
       }
       refreshButtons();
       break;
@@ -706,8 +747,116 @@ function send(cmd) {
   });
 }
 
+// ---------- Rest timer ----------
+// Counts down after each set (length chosen with the chips, remembered on this phone),
+// then counts up "over" until the next set starts. While resting it pings the board
+// once a minute so it doesn't fall asleep (any command resets its sleep timer).
+const REST_KEY = 'situp_rest_s';
+const REST_KEEPALIVE_MAX_MS = 15 * 60 * 1000;   // stop pinging after 15 min of rest
+const REST_GAP_MAX_S = 20 * 60;                  // longer gaps aren't "rest", just a new session
+let restLen = 60;
+try { const v = parseInt(localStorage.getItem(REST_KEY), 10); if ([30, 60, 90, 120].includes(v)) restLen = v; } catch (_) {}
+let rest = null;          // { start, end, alerted } while resting
+let lastSetEnd = null;    // { at, person } of the last finished set on this page
+let lastPing = 0;
+
+function restBeforeSeconds(started) {
+  if (!lastSetEnd || lastSetEnd.person !== $('person').value) return null;
+  const s = Math.round((started.getTime() - lastSetEnd.at) / 1000);
+  return s >= 0 && s <= REST_GAP_MAX_S ? s : null;
+}
+
+function drawRestChips() {
+  document.querySelectorAll('[data-rest]').forEach(b =>
+    b.setAttribute('aria-pressed', String(+b.dataset.rest === restLen)));
+}
+
+function startRest(seconds = restLen) {
+  const now = Date.now();
+  rest = { start: now, end: now + seconds * 1000, alerted: false };
+  lastPing = now;
+  $('restActions').style.display = 'flex';
+  tickRest();
+}
+
+function stopRest() {
+  rest = null;
+  $('restActions').style.display = 'none';
+  $('restLabel').textContent = 'Rest timer · starts when you stop a set';
+  $('restClock').textContent = fmtTime(restLen * 1000);
+  $('restClock').classList.remove('over');
+  $('restFill').style.width = '0';
+  $('restFill').classList.remove('done');
+  $('startBtn').classList.remove('ready');
+}
+
+function beep() {
+  try {
+    const ctx = beep.ctx || (beep.ctx = new (window.AudioContext || window.webkitAudioContext)());
+    [0, 0.25, 0.5].forEach(t => {
+      const o = ctx.createOscillator(), g = ctx.createGain();
+      o.frequency.value = 880; o.connect(g); g.connect(ctx.destination);
+      g.gain.setValueAtTime(0.25, ctx.currentTime + t);
+      g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + t + 0.18);
+      o.start(ctx.currentTime + t); o.stop(ctx.currentTime + t + 0.2);
+    });
+  } catch (_) { /* no audio */ }
+}
+
+function tickRest() {
+  if (!rest) return;
+  const now = Date.now();
+  const left = rest.end - now;
+  const total = rest.end - rest.start;
+  if (left > 0) {
+    $('restLabel').textContent = 'Resting';
+    $('restClock').textContent = fmtTime(left + 999);
+    $('restClock').classList.remove('over');
+    $('restFill').style.width = `${Math.min(100, (1 - left / total) * 100)}%`;
+    $('restFill').classList.remove('done');
+  } else {
+    if (!rest.alerted) {
+      rest.alerted = true;
+      beep();
+      if (navigator.vibrate) navigator.vibrate([200, 100, 200, 100, 200]);
+      speak('Rest over. Next set');
+      setPhase('Rest over: lie down and tap Start set', true);
+    }
+    $('restLabel').textContent = 'Rest over';
+    $('restClock').textContent = '+' + fmtTime(-left);
+    $('restClock').classList.add('over');
+    $('restFill').style.width = '100%';
+    $('restFill').classList.add('done');
+  }
+  $('startBtn').classList.toggle('ready', rest.alerted && !running && connected());
+  // Keep the board awake while resting
+  if (connected() && now - lastPing >= 60000 && now - rest.start < REST_KEEPALIVE_MAX_MS) {
+    lastPing = now;
+    send('k');    // not a command; it only resets the board's sleep timer
+  }
+}
+setInterval(tickRest, 250);
+
+document.querySelectorAll('[data-rest]').forEach(b => b.addEventListener('click', () => {
+  restLen = +b.dataset.rest;
+  try { localStorage.setItem(REST_KEY, String(restLen)); } catch (_) {}
+  drawRestChips();
+  if (running) return;
+  if (rest) startRest(restLen);              // restart with the new length
+  else $('restClock').textContent = fmtTime(restLen * 1000);
+}));
+$('restAdd').onclick = () => { if (rest) { if (rest.alerted) { rest.end = Date.now(); rest.alerted = false; } rest.end += 15000; tickRest(); } };
+$('restSkip').onclick = () => stopRest();
+drawRestChips();
+$('restClock').textContent = fmtTime(restLen * 1000);
+
 // ---------- Start / Stop ----------
 $('startBtn').onclick = () => {
+  // Unlock sound for the rest-over beep (browsers only allow audio started by a tap)
+  try {
+    beep.ctx = beep.ctx || new (window.AudioContext || window.webkitAudioContext)();
+    if (beep.ctx.state === 'suspended') beep.ctx.resume();
+  } catch (_) {}
   if (running) { send('x'); return; }
   starting = true;
   setPhase('Calibrating… hold still');

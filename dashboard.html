@@ -170,7 +170,7 @@
         <table>
           <thead><tr>
             <th>When</th><th class="who-col">Who</th><th class="num">Reps</th><th class="num">Partial</th>
-            <th class="num">Time</th><th class="num">Pace (s/rep)</th><th></th>
+            <th class="num">Time</th><th class="num">Pace (s/rep)</th><th class="num">Rest before</th><th></th>
           </tr></thead>
           <tbody id="setRows"></tbody>
         </table>
@@ -417,6 +417,7 @@ function renderTable(sets) {
       `<td>${fmtWhen(s.started_at)}</td><td class="who-col">${s.person || ''}</td><td class="num"><b>${s.reps}</b></td>` +
       `<td class="num">${s.partials || 0}</td><td class="num">${fmtDur(s.duration_ms)}</td>` +
       `<td class="num">${s.avg_pace_s ? Number(s.avg_pace_s).toFixed(1) : '–'}</td>` +
+      `<td class="num">${s.rest_before_s != null ? fmtDur(s.rest_before_s * 1000) : '–'}</td>` +
       `<td class="num"><button class="del" data-id="${s.id}">Delete</button></td>`;
     body.appendChild(tr);
   });
@@ -449,7 +450,7 @@ function renderAll() {
 // ---------- data ----------
 async function loadSets() {
   const { data, error } = await sb.from('situp_sets')
-    .select('id, person, started_at, duration_ms, reps, partials, avg_pace_s, rep_times_ms')
+    .select('id, person, started_at, duration_ms, reps, partials, avg_pace_s, rest_before_s, rep_times_ms')
     .order('started_at', { ascending: false })
     .limit(5000);
   if (error) { $('empty').textContent = 'Could not load sets: ' + error.message; $('empty').style.display = 'block'; return; }
